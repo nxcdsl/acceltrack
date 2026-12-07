@@ -1,3 +1,4 @@
+import Foundation
 import SwiftUI
 
 struct AboutView: View {
@@ -20,7 +21,7 @@ struct AboutView: View {
                             Text("AccelTrack")
                                 .font(.system(size: 22, weight: .bold, design: .rounded))
                                 .foregroundColor(Theme.text)
-                            Text("GPS + 惯性传感器融合的车载性能计时器")
+                            Text("GPS + 惯性传感器融合的车载性能计时器 · 摄像头背景 · 语音播报")
                                 .font(.system(size: 12))
                                 .foregroundColor(Theme.dim)
                         }
@@ -54,7 +55,7 @@ struct AboutView: View {
                             bullet("本 App 仅用于个人性能测试与娱乐，请务必在封闭道路或赛道使用，遵守交通法规。")
                         }
 
-                        Text("版本 1.0.0")
+                        Text("版本 " + Bundle.main.appVersion)
                             .font(.system(size: 10))
                             .foregroundColor(Theme.dim.opacity(0.7))
                             .padding(.top, 4)
@@ -99,5 +100,14 @@ struct AboutView: View {
                 .foregroundColor(Theme.text.opacity(0.85))
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+
+extension Bundle {
+    var appVersion: String {
+        let v = infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let b = infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(v) (\(b))"
     }
 }
