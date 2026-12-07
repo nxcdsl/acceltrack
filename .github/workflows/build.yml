@@ -1,0 +1,116 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "AccelTrack/**"
+      - "AccelTrack.xcodeproj/**"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          set -e
+          ls -d /Applications/Xcode*.app || true
+          newest=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$newest"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -E "iphoneos" || true
+
+      - name: Build app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project AccelTrack.xcodeproj \
+            -scheme AccelTrack \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/AccelTrack.app"
+          test -d "$APP"
+          rm -rf Payload AccelTrack-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          /usr/bin/zip -qry AccelTrack-unsigned.ipa Payload
+          ls -lh AccelTrack-unsigned.ipa
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          APP="Payload/AccelTrack.app"
+          echo "== bundle =="
+          ls -la "$APP"
+          echo "== info.plist =="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          echo "== permissions =="
+          /usr/libexec/PlistBuddy -c "Print :NSLocationWhenInUseUsageDescription" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSMotionUsageDescription" "$APP/Info.plist"
+          echo "== icon =="
+          test -f "$APP/AppIcon60x60@2x.png" && echo "icon ok" || ls "$APP" | head -40
+          echo "== binary =="
+          lipo -info "$APP/AccelTrack" || true
+          otool -L "$APP/AccelTrack" | head -20 || true
+          du -sh "$APP"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AccelTrack-unsigned-ipa
+          path: AccelTrack-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "Payload/AccelTrack.app/Info.plist")
+          TAG="v$VERSION"
+          ASSET="AccelTrack-$VERSION-unsigned.ipa"
+          cp AccelTrack-unsigned.ipa "$ASSET"
+          NOTES=$(cat <<'EOF'
+          ## AccelTrack（未签名 IPA）
+
+          GPS + 加速度计融合的车辆性能测试工具：0-100 km/h 加速计时、G 值曲线、速度曲线、分段成绩表。
+
+          ### 安装方式（任选一种）
+          1. **TrollStore**（iOS 14.0-16.6.1 / 17.0）：直接在手机上下载 IPA，用 TrollStore 打开安装，永久有效。
+          2. **Sideloadly / AltStore / Esign**：电脑或手机上导入本 IPA，用自己的 Apple ID 重签名安装（免费证书 7 天有效）。
+          3. **Xcode**：把 IPA 里的 `AccelTrack.app` 拖进 Xcode 的 Window > Devices 安装（需已登录开发者账号）。
+
+          ### 首次启动
+          允许「定位（使用 App 期间）」和「运动与健身」权限，然后把手机固定在车内前方（竖直或水平均可，保持不动）。
+
+          详细说明见仓库 README。
+          EOF
+          )
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "AccelTrack $VERSION" --notes "$NOTES"
+          gh release upload "$TAG" "$ASSET" --clobber
+          echo "### 下载 🚗 [${ASSET}](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET})" >> "$GITHUB_STEP_SUMMARY"
