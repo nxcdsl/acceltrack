@@ -430,9 +430,13 @@ final class SpeedEngine: NSObject, ObservableObject {
         if milestone == nil || best.to > (milestone?.to ?? 0) {
             milestone = best
             if best.to > announcedTo {
-                announcedTo = best.to
-                if voiceEnabled {
-                    VoiceAnnouncer.shared.announceMilestone(to: best.to, time: best.time)
+                let keySpeeds: [Double] = [25, 50, 60, 100, 200]
+                let isKey = keySpeeds.contains { abs($0 - best.to) < 0.5 } || abs(best.to - target) < 0.5
+                if isKey {
+                    announcedTo = best.to
+                    if voiceEnabled {
+                        VoiceAnnouncer.shared.announceMilestone(to: best.to, time: best.time)
+                    }
                 }
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }

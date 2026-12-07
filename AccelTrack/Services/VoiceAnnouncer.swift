@@ -53,6 +53,6 @@ final class VoiceAnnouncer {
     }
 
     func announceStart() {
-        speak("开始计时，加油")
+        speak("加油")
     }
 }

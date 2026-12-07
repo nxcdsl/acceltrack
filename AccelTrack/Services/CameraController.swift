@@ -11,6 +11,7 @@ final class CameraController: NSObject, ObservableObject {
     let session = AVCaptureSession()
 
     private var configured = false
+    private var wantRun = false
     private let queue = DispatchQueue(label: "acceltrack.camera")
 
     func requestPermission() {
@@ -19,7 +20,10 @@ final class CameraController: NSObject, ObservableObject {
             authorized = true
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { ok in
-                DispatchQueue.main.async { self.authorized = ok }
+                DispatchQueue.main.async {
+                    self.authorized = ok
+                    if ok && self.wantRun { self.start() }
+                }
             }
         default:
             authorized = false
@@ -27,6 +31,7 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func start() {
+        wantRun = true
         requestPermission()
         guard authorized else { return }
         configureIfNeeded()
@@ -39,6 +44,7 @@ final class CameraController: NSObject, ObservableObject {
     }
 
     func stop() {
+        wantRun = false
         let s = session
         queue.async {
             if s.isRunning { s.stopRunning() }
