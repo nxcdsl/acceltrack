@@ -14,6 +14,7 @@ struct MeasureView: View {
     @State private var showHistory = false
     @State private var showAbout = false
     @State private var showVehicle = false
+    @State private var showSettings = false
     @State private var flash = false
 
     private static let clockFormatter: DateFormatter = {
@@ -54,6 +55,7 @@ struct MeasureView: View {
         .sheet(isPresented: $showHistory) { HistoryView() }
         .sheet(isPresented: $showAbout) { AboutView() }
         .sheet(isPresented: $showVehicle) { VehicleSheet() }
+        .sheet(isPresented: $showSettings) { SettingsSheet() }
         .onAppear {
             applyCameraState()
             updateWeatherIfNeeded()
@@ -256,7 +258,11 @@ struct MeasureView: View {
                 VStack(alignment: .trailing, spacing: 4) {
                     infoLine("最大 G", String(format: "%.2f G", engine.gPeak))
                     infoLine("温度", tempText)
-                    infoLine("海拔", engine.altitude > 0 ? String(format: "%.0f m", engine.altitude) : "--")
+                    if engine.launchSpeed > 0.5 {
+                        infoLine("起跑速度", String(format: "%.1f km/h", engine.launchSpeed))
+                    } else {
+                        infoLine("海拔", engine.altitude > 0 ? String(format: "%.0f m", engine.altitude) : "--")
+                    }
                 }
             }
         }
@@ -314,9 +320,12 @@ struct MeasureView: View {
     }
 
     private var stateHint: String {
+        if engine.state != .idle && engine.gpsFixAge > 3.0 && engine.gpsFixAge < 50 {
+            return String(format: "GPS 延迟 %.1fs，尽量保持天空视野", engine.gpsFixAge)
+        }
         switch engine.state {
         case .idle: return "点击开始后踩下油门"
-        case .armed: return "起步即自动计时"
+        case .armed: return engine.launching ? "已检测到起步" : "起步自动计时，不用手动按"
         case .running: return "保持直线，全力加速"
         case .finished: return "成绩已保存到历史记录"
         }
@@ -550,7 +559,7 @@ struct MeasureView: View {
     }
 
     private var footnote: some View {
-        Text("手机固定在车内（竖直或水平均可），起步前保持静止 3 秒完成校准。可以用系统「屏幕录制」把摄像头画面和实时数据一起录下来分享。")
+        Text("手机固定在车内（竖直或水平均可）。点开始后保持静止片刻，起步瞬间自动计时（加速度突变触发，蠕行不会误触发）。可用系统「屏幕录制」把画面和数据一起录下来。")
             .font(.system(size: 10))
             .foregroundColor(Theme.dim.opacity(0.75))
             .multilineTextAlignment(.center)

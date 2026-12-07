@@ -21,16 +21,26 @@ enum EngineState: String {
     }
 }
 
-/// GPS 速度 + 惯性传感器融合的测速引擎。
+/// GPS 速度 + 惯性传感器融合的测速引擎（v2）。
 ///
-/// 速度来源：
-///  1. CLLocation 的 `speed`（1 Hz，绝对精度高，但刷新率低）
-///  2. CMMotionManager 的 `userAcceleration`（50 Hz，投影到车辆前进方向后积分）
-/// 用一维卡尔曼滤波把两者融合：加速度负责高频细节，GPS 负责长期精度与零漂校正。
+/// 速度模型（关键改动）：
+///   每次 GPS 定位到达时把速度「钉」在 GPS 值上（GPS Doppler 速度精度约 ±0.1~0.3 m/s），
+///   之后只用一个 GPS 周期（约 1 秒）内的加速度积分做插值，下次定位到达时重新对齐。
+///   → 不会累积漂移，也不会因为加速度计方向估错而出现「没速度」。
+///   定位包按 `timestamp` 回推到真实采样时刻（补偿系统延迟）；`speedAccuracy < 0`
+///   的定位包不再丢弃（iPhone 上很常见），改用保守噪声估计。
+///
+/// 起跑判定（关键改动）：
+///   不再用「速度 > 1.2 km/h」触发（热胎蠕行、怠速溜车会误触发）。
+///   改成 **加速度突变边沿检测**：先有一段接近静止的安静期，随后纵向加速度持续 > 0.12 g
+///   超过 0.25 秒才认定起跑，并要求随后速度确实上升，否则自动取消。
+///   计时零点默认再往后推 0.3 m（1 英尺 rollout，与 Dragy / RaceLogic 口径一致），
+///   起步瞬间的残余速度、轮胎打滑都不会污染成绩。
 final class SpeedEngine: NSObject, ObservableObject {
 
     static let g0: Double = 9.80665
     static let targetOptions: [Double] = [25, 50, 60, 100, 120, 160, 200]
+    static let rolloutOptions: [Double] = [0, 0.3, 1.0]
 
     static let tableSpecs: [(Double, Double)] = [
         (0, 10), (0, 20), (0, 25), (0, 30), (0, 40), (0, 50),
@@ -58,12 +68,22 @@ final class SpeedEngine: NSObject, ObservableObject {
     @Published var lastResult: RunResult?
     @Published var unauthorized = false
     @Published var motionAvailable = true
-    /// 最近达成的分段成绩（例如 0-50 达成后即为 0-50）
     @Published var milestone: SplitRecord?
     @Published var coordinate: CLLocationCoordinate2D?
 
+    // 诊断信息
+    @Published var gpsFixAge: Double = 99
+    @Published var gpsHz: Double = 0
+    @Published var launchSpeed: Double = 0
+    @Published var launching = false
+
     var onFinish: ((RunResult) -> Void)?
     var voiceEnabled: Bool = true
+
+    /// 起跑滑行距离（米）：0 = 严格按加速度起点；0.3 = 1 英尺 rollout（默认）
+    var rollout: Double = 0.3 {
+        didSet { UserDefaults.standard.set(rollout, forKey: "rolloutDistance") }
+    }
 
     // MARK: - Sensors
 
@@ -71,37 +91,50 @@ final class SpeedEngine: NSObject, ObservableObject {
     private let motion = CMMotionManager()
     private var ticker: Timer?
 
-    // MARK: - Fusion state
+    // MARK: - Speed fusion
 
-    private var v: Double = 0            // m/s
-    private var pv: Double = 4           // 速度方差
-    private var lastPredict: TimeInterval = 0
+    private var baseSpeed: Double = 0      // m/s，最近一次 GPS 定位的速度
+    private var integ: Double = 0          // 加速度积分 (m/s)
+    private var integRing: [(t: TimeInterval, i: Double)] = []
+    private var v: Double = 0              // m/s
+    private var gpsValid = false
+    private var lastFixWall = Date.distantPast
+    private var fixStamps: [Date] = []
 
+    // MARK: - Accelerometer
+
+    private var aFilt: Double = 0
     private var hasForward = false
     private var fx: Double = 1
     private var fy: Double = 0
-    private var lockStart: TimeInterval = 0
     private var sumX: Double = 0
     private var sumY: Double = 0
-    private var gFilt: Double = 0
-    private var gNow: Double = 0
+    private var sumN: Double = 0
     private var biasX: Double = 0
     private var biasY: Double = 0
     private var biasZ: Double = 0
-    private var lastMotionTime: TimeInterval = 0
+    private var lastMotionT: TimeInterval = 0
+
+    // MARK: - Launch detector
+
+    private var lastQuiet: TimeInterval = -99
+    private var onsetStart: TimeInterval = 0
+    private var launchT: TimeInterval = 0
+    private var launchDist: Double = 0
+    private var launchPending = false
+    private var armedAt: TimeInterval = 0
 
     // MARK: - Run state
 
     private var t0: TimeInterval = 0
-    private var armedAt: TimeInterval = 0
-    private var distAcc: Double = 0
+    private var distTotal: Double = 0
     private var altStart: Double = 0
     private var altMax: Double = -9999
     private var lastRecord: TimeInterval = 0
     private var peak: Double = 0
-    private var buffer: [(TimeInterval, Double)] = []
     private var targetHit = false
     private var announcedTo: Double = 0
+    private var rawSamples: [ChartSample] = []
 
     override init() {
         super.init()
@@ -112,6 +145,7 @@ final class SpeedEngine: NSObject, ObservableObject {
         loc.pausesLocationUpdatesAutomatically = false
         motion.deviceMotionUpdateInterval = 0.02
         motionAvailable = motion.isDeviceMotionAvailable
+        rollout = UserDefaults.standard.object(forKey: "rolloutDistance") as? Double ?? 0.3
     }
 
     // MARK: - Lifecycle
@@ -143,28 +177,32 @@ final class SpeedEngine: NSObject, ObservableObject {
 
     func arm() {
         reset()
-        peak = 0
-        gPeak = 0
-        targetHit = false
-        armedAt = CACurrentMediaTime()
-        buffer.removeAll()
         startSensors()
+        armedAt = CACurrentMediaTime()
+        lastQuiet = armedAt - 5
         state = .armed
     }
 
     func reset() {
         state = .idle
         motion.stopDeviceMotionUpdates()
-        lastMotionTime = 0
+        lastMotionT = 0
         v = 0
-        pv = 4
-        gFilt = 0
-        gNow = 0
+        aFilt = 0
+        hasForward = false
+        sumX = 0
+        sumY = 0
+        sumN = 0
+        launchPending = false
+        launching = false
+        onsetStart = 0
+        peak = 0
+        gPeak = 0
         speedKmh = 0
         gLive = 0
         elapsed = 0
         distance = 0
-        distAcc = 0
+        distTotal = 0
         altGain = 0
         slope = 0
         targetTime = nil
@@ -172,20 +210,28 @@ final class SpeedEngine: NSObject, ObservableObject {
         announcedTo = 0
         samples = []
         splits = []
-        buffer = []
-        hasForward = false
-        lockStart = 0
+        rawSamples = []
+        launchSpeed = 0
+        targetHit = false
+    }
+
+    /// 重新学习加速度计零偏与安装方向
+    func recalibrate() {
+        biasX = 0
+        biasY = 0
+        biasZ = 0
         sumX = 0
         sumY = 0
+        sumN = 0
+        hasForward = false
+        lastQuiet = CACurrentMediaTime() - 5
     }
 
     func setTarget(_ t: Double) {
         guard state != .running else { return }
         target = t
         targetTime = nil
-        if state == .finished {
-            state = .idle
-        }
+        if state == .finished { state = .idle }
     }
 
     func cycleTarget() {
@@ -193,8 +239,9 @@ final class SpeedEngine: NSObject, ObservableObject {
             setTarget(100)
             return
         }
-        let next = SpeedEngine.targetOptions[(idx + 1) % SpeedEngine.targetOptions.count]
-        setTarget(next)
+        target = SpeedEngine.targetOptions[(idx + 1) % SpeedEngine.targetOptions.count]
+        targetTime = nil
+        if state == .finished { state = .idle }
     }
 
     private func startSensors() {
@@ -224,28 +271,23 @@ final class SpeedEngine: NSObject, ObservableObject {
 
     private func onMotion(_ d: CMDeviceMotion) {
         let now = CACurrentMediaTime()
-        var dt = lastMotionTime == 0 ? 0.02 : now - lastMotionTime
+        var dt = lastMotionT == 0 ? 0.02 : now - lastMotionT
         if dt <= 0.0001 || dt > 0.5 { dt = 0.02 }
-        lastMotionTime = now
+        lastMotionT = now
 
         let ua = d.userAcceleration
-        let rawX = ua.x
-        let rawY = ua.y
-        let rawZ = ua.z
 
-        // 静止时缓慢学习零偏
-        if state != .running && v * 3.6 < 3 {
-            let k = 0.02
-            biasX += (rawX - biasX) * k
-            biasY += (rawY - biasY) * k
-            biasZ += (rawZ - biasZ) * k
+        if state != .running && abs(ua.x) < 0.08 && abs(ua.y) < 0.08 && abs(ua.z) < 0.08 {
+            let k = 0.008
+            biasX += (ua.x - biasX) * k
+            biasY += (ua.y - biasY) * k
+            biasZ += (ua.z - biasZ) * k
         }
 
-        let ax = rawX - biasX
-        let ay = rawY - biasY
-        let az = rawZ - biasZ
+        let ax = ua.x - biasX
+        let ay = ua.y - biasY
+        let az = ua.z - biasZ
 
-        // 用重力方向取水平面
         let gx = d.gravity.x
         let gy = d.gravity.y
         let gz = d.gravity.z
@@ -261,30 +303,26 @@ final class SpeedEngine: NSObject, ObservableObject {
         var gInst: Double
         if hasForward {
             gInst = hx * fx + hy * fy
-            // 缓慢跟踪前进方向（仅在明显纵向加速时更新，避免转弯污染）
             if hmag > 0.04 {
                 let dx = hx / hmag
                 let dy = hy / hmag
                 if dx * fx + dy * fy > 0.6 {
-                    let nx = fx + 0.02 * dx
-                    let ny = fy + 0.02 * dy
+                    let nx = fx + 0.015 * dx
+                    let ny = fy + 0.015 * dy
                     let nm = max(0.0001, (nx * nx + ny * ny).squareRoot())
                     fx = nx / nm
                     fy = ny / nm
                 }
             }
         } else {
-            // 起跑阶段：用水平加速度的模长近似纵向加速度，同时锁定前进方向
             gInst = hmag
-            if state == .running {
-                if hmag > 0.05 {
-                    sumX += hx
-                    sumY += hy
-                    if lockStart == 0 { lockStart = now }
-                }
-                if lockStart > 0 && now - lockStart > 0.8 {
+            if hmag > 0.06 {
+                sumX += hx
+                sumY += hy
+                sumN += 1
+                if sumN >= 10 {
                     let m = (sumX * sumX + sumY * sumY).squareRoot()
-                    if m > 0.02 {
+                    if m > 0.04 {
                         fx = sumX / m
                         fy = sumY / m
                         hasForward = true
@@ -293,19 +331,120 @@ final class SpeedEngine: NSObject, ObservableObject {
             }
         }
 
-        gFilt += (gInst - gFilt) * 0.2
-        gNow = gFilt
+        aFilt += (gInst - aFilt) * 0.22
 
-        guard state == .running else { return }
+        // 死区：静止振动不参与积分，避免速度自己往上爬
+        var aUse = aFilt
+        if abs(aUse) < 0.028 { aUse = 0 }
+        if !hasForward && (state == .running || launchPending) { aUse = gInst * 0.9 }
 
-        let a = max(-1.6, min(1.6, gNow)) * SpeedEngine.g0
-        v += a * dt
-        if v < 0 { v = 0 }
-        pv += 0.05 * dt
-        if pv > 25 { pv = 25 }
-        distAcc += v * dt
-        let absG = abs(gNow)
-        if absG > peak { peak = absG }
+        if state == .armed || state == .running || launchPending {
+            integ += aUse * SpeedEngine.g0 * dt
+            integRing.append((now, integ))
+            if integRing.count > 400 { integRing.removeFirst(integRing.count - 400) }
+        }
+
+        if state == .armed && !launchPending {
+            detectLaunch(now: now)
+        }
+
+        if state == .running || launchPending {
+            distTotal += max(0, baseSpeed + integ) * dt
+            let absG = abs(gInst)
+            if absG > peak { peak = absG }
+
+            if launchPending || state == .running {
+                rawSamples.append(ChartSample(id: rawSamples.count,
+                                              t: now - launchT,
+                                              speed: max(0, baseSpeed + integ) * 3.6,
+                                              g: aFilt,
+                                              alt: altitude - altStart,
+                                              dist: max(0, distTotal - launchDist)))
+                if rawSamples.count > 4000 { rawSamples.removeFirst(1000) }
+            }
+        }
+    }
+
+    // MARK: - Launch detection
+
+    private func detectLaunch(now: TimeInterval) {
+        if abs(aFilt) < 0.07 {
+            lastQuiet = now
+            onsetStart = 0
+            return
+        }
+
+        guard aFilt > 0.12, now - lastQuiet < 2.0 else { return }
+
+        if onsetStart == 0 { onsetStart = now }
+        guard now - onsetStart >= 0.25 else { return }
+
+        launchT = onsetStart - 0.04
+        launchDist = distTotal
+        launchPending = true
+        launching = true
+        onsetStart = 0
+        launchSpeed = max(0, baseSpeed + integ) * 3.6
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+        rawSamples = [ChartSample(id: 0, t: 0, speed: launchSpeed, g: aFilt, alt: altitude - altStart, dist: 0)]
+
+        if rollout <= 0.001 {
+            startTiming(at: launchT)
+        }
+    }
+
+    private func cancelLaunch() {
+        launchPending = false
+        launching = false
+        state = .armed
+        rawSamples = []
+        lastQuiet = CACurrentMediaTime() - 5
+    }
+
+    private func startTiming(at tCross: TimeInterval) {
+        t0 = tCross
+        state = .running
+        launching = true
+        launchPending = false
+        targetHit = false
+        peak = 0
+        gPeak = 0
+        targetTime = nil
+        milestone = nil
+        announcedTo = 0
+        altStart = altitude
+        altMax = altitude
+        lastRecord = 0
+        elapsed = 0
+        splits = []
+
+        let s = interpolate(at: tCross)
+        samples = [ChartSample(id: 0, t: 0, speed: s.speed, g: 0, alt: 0, dist: 0)]
+
+        if voiceEnabled {
+            VoiceAnnouncer.shared.announceStart()
+        }
+    }
+
+    private func interpolate(at t: TimeInterval) -> (speed: Double, dist: Double) {
+        guard let first = rawSamples.first, let last = rawSamples.last else {
+            return (launchSpeed, 0)
+        }
+        if t <= first.t { return (first.speed, first.dist) }
+        if t >= last.t { return (last.speed, last.dist) }
+        var i = 1
+        while i < rawSamples.count {
+            let a = rawSamples[i - 1]
+            let b = rawSamples[i]
+            if a.t <= t && b.t >= t {
+                let span = b.t - a.t
+                let f = span > 0.0001 ? (t - a.t) / span : 0
+                return (a.speed + f * (b.speed - a.speed), a.dist + f * (b.dist - a.dist))
+            }
+            i += 1
+        }
+        return (last.speed, last.dist)
     }
 
     // MARK: - Ticker
@@ -313,110 +452,92 @@ final class SpeedEngine: NSObject, ObservableObject {
     private func publish() {
         let now = CACurrentMediaTime()
 
+        v = max(0, baseSpeed + integ)
+        speedKmh = v * 3.6
+        gLive = aFilt
+        distance = max(0, distTotal - launchDist - rollout)
+        gpsFixAge = lastFixWall == .distantPast ? 99 : Date().timeIntervalSince(lastFixWall)
+
+        if state == .armed && !launchPending && now - armedAt > 300 {
+            reset()
+            return
+        }
+
+        if launchPending {
+            let d = distTotal - launchDist
+            if d >= rollout {
+                var tCross = now
+                var i = 1
+                while i < rawSamples.count {
+                    let a = rawSamples[i - 1]
+                    let b = rawSamples[i]
+                    if a.dist < rollout && b.dist >= rollout {
+                        let span = b.dist - a.dist
+                        let f = span > 0.0001 ? (rollout - a.dist) / span : 0
+                        tCross = launchT + a.t + f * (b.t - a.t)
+                        break
+                    }
+                    i += 1
+                }
+                startTiming(at: tCross)
+            } else if now - launchT > 3.0 {
+                cancelLaunch()
+            }
+        }
+
         if state == .running {
             elapsed = max(0, now - t0)
-        }
-        speedKmh = max(0, v * 3.6)
-        gLive = gNow
-        distance = distAcc
 
-        switch state {
-        case .armed:
-            if now - armedAt > 240 { reset(); return }
-            buffer.append((now, speedKmh))
-            if buffer.count > 400 { buffer.removeFirst(buffer.count - 400) }
-            if speedKmh >= 1.2 { launch(now: now) }
-
-        case .running:
             if altitude.isFinite && altitude > altMax { altMax = altitude }
-            if distAcc > 15 && altMax > -9000 {
+            if distTotal - launchDist > 20 && altMax > -9000 {
                 let d = altMax - altStart
                 altGain = max(0, d)
-                slope = d / distAcc * 100
+                slope = d / max(1, distTotal - launchDist) * 100
             }
+
             if now - lastRecord >= 0.09 {
                 lastRecord = now
-                appendSample()
+                appendChartSample()
                 refreshSplits()
                 if !targetHit && speedKmh >= target {
                     targetHit = true
                     finish()
                     return
                 }
-                if elapsed > 60 {
-                    finish()
-                    return
-                }
-            }
-
-        case .idle, .finished:
-            break
-        }
-    }
-
-    private func launch(now: TimeInterval) {
-        var cross = now
-        if buffer.count >= 2 {
-            var i = buffer.count - 1
-            while i > 0 {
-                let a = buffer[i - 1]
-                let b = buffer[i]
-                if a.1 < 0.5 && b.1 >= 0.5 {
-                    let span = b.1 - a.1
-                    let f = span > 0.0001 ? (0.5 - a.1) / span : 0
-                    cross = a.0 + f * (b.0 - a.0)
-                    break
-                }
-                i -= 1
+                if elapsed > 60 { finish() }
             }
         }
-        begin(at: cross)
     }
 
-    private func begin(at t: TimeInterval) {
-        t0 = t
-        distAcc = 0
-        peak = 0
-        gPeak = 0
-        gFilt = 0
-        targetHit = false
-        altStart = altitude
-        altMax = altitude
-        lastRecord = 0
-        elapsed = 0
-        targetTime = nil
-        samples = [ChartSample(id: 0, t: 0, speed: 0, g: 0, alt: 0, dist: 0)]
-        splits = []
-        milestone = nil
-        announcedTo = 0
-        hasForward = false
-        lockStart = 0
-        sumX = 0
-        sumY = 0
-        buffer.removeAll()
-        state = .running
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        if voiceEnabled {
-            VoiceAnnouncer.shared.announceStart()
-        }
-    }
-
-    private func appendSample() {
-        let s = ChartSample(id: samples.count,
-                            t: elapsed,
-                            speed: speedKmh,
-                            g: gNow,
-                            alt: altitude - altStart,
-                            dist: distAcc)
-        samples.append(s)
-        if samples.count > 3000 {
-            samples.removeFirst(500)
-        }
+    private func appendChartSample() {
+        let relAlt = altitude - altStart
+        let d = max(0, distTotal - launchDist)
+        samples.append(ChartSample(id: samples.count,
+                                   t: elapsed,
+                                   speed: speedKmh,
+                                   g: aFilt,
+                                   alt: relAlt,
+                                   dist: max(0, d - rollout)))
+        if samples.count > 2000 { samples.removeFirst(300) }
         if peak > gPeak { gPeak = peak }
     }
 
+    /// rawSamples（t 相对起跑瞬间）→ 以 rollout 终点为 0 时刻
+    private func normalizedSamples() -> [ChartSample] {
+        let rel = t0 - launchT
+        guard rel > 0.0001 else { return rawSamples }
+        var out: [ChartSample] = []
+        out.reserveCapacity(rawSamples.count)
+        for s in rawSamples where s.t >= rel - 0.0001 {
+            var c = s
+            c.t = s.t - rel
+            out.append(c)
+        }
+        return out
+    }
+
     private func refreshSplits() {
-        let live = SplitMath.compute(samples: samples, specs: SpeedEngine.allSpecs)
+        let live = SplitMath.compute(samples: normalizedSamples(), specs: SpeedEngine.allSpecs)
         splits = live
 
         if targetTime == nil {
@@ -425,7 +546,6 @@ final class SpeedEngine: NSObject, ObservableObject {
             }
         }
 
-        // 取已经达成的最快档位作为「当前成绩」，并做语音播报
         guard let best = live.filter({ $0.from < 0.001 }).max(by: { $0.to < $1.to }) else { return }
         if milestone == nil || best.to > (milestone?.to ?? 0) {
             milestone = best
@@ -448,10 +568,11 @@ final class SpeedEngine: NSObject, ObservableObject {
     func finish() {
         guard state == .running else { return }
         elapsed = max(elapsed, 0.02)
-        appendSample()
+        appendChartSample()
 
-        let all = SplitMath.compute(samples: samples, specs: SpeedEngine.allSpecs)
-        let top = samples.map { $0.speed }.max() ?? 0
+        let norm = normalizedSamples()
+        let all = SplitMath.compute(samples: norm, specs: SpeedEngine.allSpecs)
+        let top = norm.map { $0.speed }.max() ?? speedKmh
         let tt = all.first(where: { $0.from < 0.001 && $0.to >= target })?.time ?? 0
 
         let result = RunResult(
@@ -470,8 +591,10 @@ final class SpeedEngine: NSObject, ObservableObject {
         targetTime = tt > 0 ? tt : targetTime
         lastResult = result
         state = .finished
+        launchPending = false
+        launching = false
         motion.stopDeviceMotionUpdates()
-        lastMotionTime = 0
+        lastMotionT = 0
         UINotificationFeedbackGenerator().notificationOccurred(.success)
         onFinish?(result)
     }
@@ -483,17 +606,61 @@ final class SpeedEngine: NSObject, ObservableObject {
         if l.verticalAccuracy > 0 { altitude = l.altitude }
         if l.horizontalAccuracy < 200 { coordinate = l.coordinate }
 
-        guard l.speed >= 0, l.speedAccuracy >= 0 else { return }
+        // 用 timestamp 回推真实采样时刻，补偿系统延迟
+        let now = CACurrentMediaTime()
+        let age = min(max(Date().timeIntervalSince(l.timestamp), 0), 1.5)
+        let tFix = now - age
+
+        guard l.speed >= 0, l.horizontalAccuracy > 0, l.horizontalAccuracy < 60 else { return }
+        if gpsValid && l.timestamp <= lastFixWall { return }
+
+        lastFixWall = l.timestamp
+
+        fixStamps.append(l.timestamp)
+        if fixStamps.count > 10 { fixStamps.removeFirst(fixStamps.count - 10) }
+        if fixStamps.count >= 3 {
+            let span = fixStamps[fixStamps.count - 1].timeIntervalSince(fixStamps[0])
+            if span > 0.5 { gpsHz = Double(fixStamps.count - 1) / span }
+        }
 
         let z = l.speed
-        let r = max(Double(l.speedAccuracy), 0.15)
-        var rv = r * r + 0.04
-        if l.horizontalAccuracy > 25 { rv *= 4 }
+        var sigma = 0.25
+        if l.speedAccuracy > 0 { sigma = max(0.12, Double(l.speedAccuracy)) }
+        if l.horizontalAccuracy > 30 { sigma = max(sigma, 0.6) }
 
-        let k = pv / (pv + rv)
-        v += k * (z - v)
-        pv = (1 - k) * pv
-        if v < 0 { v = 0 }
+        if gpsValid {
+            let vAtFix = speedAt(tFix)
+            var delta = z - vAtFix
+            let maxJump = max(2.5, 4.0 * sigma)
+            if delta > maxJump { delta = maxJump }
+            if delta < -maxJump { delta = -maxJump }
+            baseSpeed = max(0, baseSpeed + delta)
+        } else {
+            baseSpeed = z
+            integ = 0
+            integRing.removeAll()
+            gpsValid = true
+        }
+    }
+
+    /// 在积分曲线上插值得到某个时刻的速度
+    private func speedAt(_ t: TimeInterval) -> Double {
+        guard let last = integRing.last else { return max(0, baseSpeed + integ) }
+        if t >= last.t { return max(0, baseSpeed + integ) }
+        guard let first = integRing.first, t > first.t else {
+            return max(0, baseSpeed + first.i)
+        }
+        var lo = 0
+        var hi = integRing.count - 1
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if integRing[mid].t <= t { lo = mid } else { hi = mid }
+        }
+        let a = integRing[lo]
+        let b = integRing[hi]
+        let span = b.t - a.t
+        let f = span > 0.0001 ? (t - a.t) / span : 0
+        return max(0, baseSpeed + a.i + (b.i - a.i) * f)
     }
 }
 
@@ -506,7 +673,6 @@ extension SpeedEngine: CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // 定位暂时失败时保持上一次融合结果
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
