@@ -46,7 +46,7 @@ final class SpeedEngine: NSObject, ObservableObject {
         (0, 10), (0, 20), (0, 25), (0, 30), (0, 40), (0, 50),
         (0, 60), (0, 70), (0, 80), (0, 100), (0, 120), (0, 160), (0, 200)
     ]
-    static let rollSpecs: [(Double, Double)] = [(60, 100), (80, 120), (100, 200)]
+    static let rollSpecs: [(Double, Double)] = [(10, 20), (25, 50), (50, 100), (60, 100), (80, 120), (100, 200)]
     static let allSpecs: [(Double, Double)] = tableSpecs + rollSpecs
 
     // MARK: - Published state
@@ -76,6 +76,11 @@ final class SpeedEngine: NSObject, ObservableObject {
     @Published var gpsHz: Double = 0
     @Published var launchSpeed: Double = 0
     @Published var launching = false
+    /// GPS 信号质量 0 无 / 1 弱 / 2 良 / 3 优
+    @Published var gpsQuality: Int = 0
+    /// 是否已达到可以开始测试的信号水平
+    @Published var gpsReady = false
+    @Published var armBlockReason: String?
 
     var onFinish: ((RunResult) -> Void)?
     var voiceEnabled: Bool = true
@@ -100,6 +105,7 @@ final class SpeedEngine: NSObject, ObservableObject {
     private var gpsValid = false
     private var lastFixWall = Date.distantPast
     private var fixStamps: [Date] = []
+    private var goodStreak = 0
 
     // MARK: - Accelerometer
 
@@ -175,12 +181,21 @@ final class SpeedEngine: NSObject, ObservableObject {
         ticker = t
     }
 
-    func arm() {
+    @discardableResult
+    func arm(force: Bool = false) -> Bool {
+        if !force && !gpsReady {
+            armBlockReason = gpsAccuracy > 0
+                ? String(format: "GPS 信号未稳定（当前精度 ±%.0f m），请等定位稳定后再开始", gpsAccuracy)
+                : "GPS 还没有定位，请在室外等待"
+            return false
+        }
+        armBlockReason = nil
         reset()
         startSensors()
         armedAt = CACurrentMediaTime()
         lastQuiet = armedAt - 5
         state = .armed
+        return true
     }
 
     func reset() {
@@ -213,6 +228,7 @@ final class SpeedEngine: NSObject, ObservableObject {
         rawSamples = []
         launchSpeed = 0
         targetHit = false
+        armBlockReason = nil
     }
 
     /// 重新学习加速度计零偏与安装方向
@@ -453,10 +469,22 @@ final class SpeedEngine: NSObject, ObservableObject {
         let now = CACurrentMediaTime()
 
         v = max(0, baseSpeed + integ)
-        speedKmh = v * 3.6
+        // 静止时 GPS 速度有 ±0.5 km/h 抖动，显示上直接归零，避免「起始速度没归零」
+        if v * 3.6 < 0.6 && abs(aFilt) < 0.05 {
+            speedKmh = 0
+        } else {
+            speedKmh = v * 3.6
+        }
         gLive = aFilt
         distance = max(0, distTotal - launchDist - rollout)
         gpsFixAge = lastFixWall == .distantPast ? 99 : Date().timeIntervalSince(lastFixWall)
+
+        // 定位丢了就立刻降级，避免用旧数据蒙混过关
+        if gpsFixAge > 3.0 {
+            gpsQuality = 0
+            gpsReady = false
+            goodStreak = 0
+        }
 
         if state == .armed && !launchPending && now - armedAt > 300 {
             reset()
@@ -623,6 +651,26 @@ final class SpeedEngine: NSObject, ObservableObject {
             if span > 0.5 { gpsHz = Double(fixStamps.count - 1) / span }
         }
 
+        // ---- GPS 信号质量（iOS 不开放卫星数量，用水平精度 + 连续稳定定位作为等效判据）----
+        let acc = l.horizontalAccuracy
+        if acc <= 12 {
+            goodStreak += 1
+        } else if acc > 25 {
+            goodStreak = 0
+        }
+        var q = 0
+        if acc <= 8 {
+            q = 3
+        } else if acc <= 15 {
+            q = 2
+        } else if acc <= 30 {
+            q = 1
+        }
+        if gpsHz > 0 && gpsHz < 0.45 { q = min(q, 1) }
+        if goodStreak >= 5 && q >= 2 { q = 3 }
+        gpsQuality = q
+        gpsReady = (q >= 2 && goodStreak >= 3)
+
         let z = l.speed
         var sigma = 0.25
         if l.speedAccuracy > 0 { sigma = max(0.12, Double(l.speedAccuracy)) }
@@ -647,9 +695,8 @@ final class SpeedEngine: NSObject, ObservableObject {
     private func speedAt(_ t: TimeInterval) -> Double {
         guard let last = integRing.last else { return max(0, baseSpeed + integ) }
         if t >= last.t { return max(0, baseSpeed + integ) }
-        guard let first = integRing.first, t > first.t else {
-            return max(0, baseSpeed + first.i)
-        }
+        guard let first = integRing.first else { return max(0, baseSpeed + integ) }
+        if t <= first.t { return max(0, baseSpeed + first.i) }
         var lo = 0
         var hi = integRing.count - 1
         while hi - lo > 1 {

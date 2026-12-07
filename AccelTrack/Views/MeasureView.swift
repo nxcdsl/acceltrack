@@ -43,6 +43,17 @@ struct MeasureView: View {
                         chartCard
                         splitsCard
                         footnote
+                        if startBlocked {
+                            Button {
+                                engine.arm(force: true)
+                            } label: {
+                                Text("信号弱，仍然开始（成绩可能不准）")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Theme.orange.opacity(0.85))
+                                    .padding(.vertical, 6)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
@@ -110,6 +121,7 @@ struct MeasureView: View {
         HStack(spacing: 8) {
             vehicleChip
             weatherChip
+            gpsChip
             Spacer(minLength: 0)
             if capture.isCaptured { recBadge }
             clockView
@@ -165,6 +177,47 @@ struct MeasureView: View {
             .background(Capsule().fill(Color.black.opacity(0.5)))
             .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
         }
+    }
+
+    private var gpsText: String {
+        switch engine.gpsQuality {
+        case 3: return "优"
+        case 2: return "良"
+        case 1: return "弱"
+        default: return "GPS"
+        }
+    }
+
+    private var gpsBarColor: Color {
+        switch engine.gpsQuality {
+        case 3: return Theme.green
+        case 2: return Theme.orange
+        case 1: return Theme.red
+        default: return Theme.faint
+        }
+    }
+
+    private var gpsChip: some View {
+        HStack(spacing: 5) {
+            HStack(alignment: .bottom, spacing: 2) {
+                ForEach(0..<3, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(i < engine.gpsQuality ? gpsBarColor : Theme.faint)
+                        .frame(width: 3, height: CGFloat(4 + i * 3))
+                }
+            }
+            Text(gpsText)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(engine.gpsQuality >= 2 ? Theme.text : Theme.dim)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
+        .background(Capsule().fill(Color.black.opacity(0.5)))
+        .overlay(Capsule().stroke(Color.white.opacity(0.1), lineWidth: 1))
+    }
+
+    private var startBlocked: Bool {
+        (engine.state == .idle || engine.state == .finished) && !engine.gpsReady
     }
 
     private var recBadge: some View {
@@ -324,7 +377,13 @@ struct MeasureView: View {
             return String(format: "GPS 延迟 %.1fs，尽量保持天空视野", engine.gpsFixAge)
         }
         switch engine.state {
-        case .idle: return "点击开始后踩下油门"
+        case .idle:
+            if !engine.gpsReady {
+                return engine.gpsAccuracy > 0
+                    ? String(format: "GPS 精度 ±%.0f m，正在稳定信号…", engine.gpsAccuracy)
+                    : "正在搜索 GPS，请到室外空旷处"
+            }
+            return "点击开始后踩下油门"
         case .armed: return engine.launching ? "已检测到起步" : "起步自动计时，不用手动按"
         case .running: return "保持直线，全力加速"
         case .finished: return "成绩已保存到历史记录"
@@ -495,15 +554,17 @@ struct MeasureView: View {
             HStack(spacing: 8) {
                 Image(systemName: engine.state == .running ? "stop.fill" : "flag.checkered")
                     .font(.system(size: 15, weight: .bold))
-                Text(buttonTitle)
+                Text(startBlocked ? "等待 GPS 定位" : buttonTitle)
                     .font(.system(size: 17, weight: .bold))
             }
             .foregroundColor(buttonTextColor)
             .frame(maxWidth: .infinity)
             .frame(height: 54)
-            .background(Capsule().fill(buttonColor))
+            .background(Capsule().fill(startBlocked ? Color.white.opacity(0.14) : buttonColor))
+            .overlay(Capsule().stroke(Color.white.opacity(startBlocked ? 0.12 : 0), lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .disabled(startBlocked)
     }
 
     private var cameraButton: some View {
